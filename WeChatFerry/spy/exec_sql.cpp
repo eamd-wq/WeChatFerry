@@ -1,4 +1,7 @@
-﻿#include <iterator>
+#include <iterator>
+#include <charconv>
+#include <memory>
+#include <stdexcept>
 
 #include "exec_sql.h"
 #include "log.h"
@@ -132,7 +135,7 @@ DbRows_t ExecDbQuery(const string db, const string sql)
         dbMap = GetDbHandles();
     }
 
-    QWORD *stmt;
+    QWORD *stmt = nullptr;
     QWORD handle = dbMap[db];
     if (handle == 0) {
         LOG_WARN("Empty handle, retrying...");
@@ -140,11 +143,14 @@ DbRows_t ExecDbQuery(const string db, const string sql)
     }
 
     int rc = func_prepare(dbMap[db], sql.c_str(), -1, &stmt, 0);
+    // 语句属于本次查询，正常、空结果和异常路径均必须释放。
+    std::unique_ptr<QWORD, Sqlite3_finalize> statement(stmt, func_finalize);
     if (rc != SQLITE_OK) {
-        return rows;
+        throw std::runtime_error("Database prepare failed");
     }
+    if (stmt == nullptr) return rows;
 
-    while (func_step(stmt) == SQLITE_ROW) {
+    while ((rc = func_step(stmt)) == SQLITE_ROW) {
         DbRow_t row;
         int col_count = func_column_count(stmt);
         for (int i = 0; i < col_count; i++) {
@@ -162,6 +168,7 @@ DbRows_t ExecDbQuery(const string db, const string sql)
         }
         rows.push_back(row);
     }
+    if (rc != SQLITE_DONE) throw std::runtime_error("Database step failed");
     return rows;
 }
 
@@ -177,8 +184,14 @@ int GetLocalIdandDbidx(uint64_t id, uint64_t *localId, uint32_t *dbIdx)
         if (dbAddr) {
             string dbname = Wstring2String(GET_WSTRING(dbAddr));
             dbMap[dbname] = GET_QWORD(dbAddr + 0x78);
-            string sql    = "SELECT localId FROM MSG WHERE MsgSvrID=" + to_string(id) + ";";
-            DbRows_t rows = ExecDbQuery(dbname, sql);
+            string sql    = "SELECT localId FROM MSG WHERE MsgSvrID=" + to_string(static_cast<int64_t>(id)) + ";";
+            DbRows_t rows;
+            try {
+                rows = ExecDbQuery(dbname, sql);
+            } catch (const std::exception &) {
+                LOG_ERROR("Message lookup query failed");
+                return -1;
+            }
             if (rows.empty()) {
                 continue;
             }
@@ -187,11 +200,18 @@ int GetLocalIdandDbidx(uint64_t id, uint64_t *localId, uint32_t *dbIdx)
                 continue;
             }
             DbField_t field = row.front();
-            if ((field.column.compare("localId") != 0) && (field.type != 1)) {
+            if ((field.column.compare("localId") != 0) || (field.type != 1)) {
                 continue;
             }
 
-            *localId = strtoull((const char *)(field.content.data()), NULL, 10);
+            if (field.content.empty()) return -1;
+            const char *begin = reinterpret_cast<const char *>(field.content.data());
+            const char *end   = begin + field.content.size();
+            const auto parsed = std::from_chars(begin, end, *localId);
+            if (parsed.ec != std::errc() || parsed.ptr != end) {
+                LOG_ERROR("Invalid local message identifier");
+                return -1;
+            }
             *dbIdx   = (uint32_t)(GET_QWORD(GET_QWORD(dbAddr + 0x28) + 0x1E8) >> 32);
 
             return 0;
@@ -209,7 +229,13 @@ vector<uint8_t> GetAudioData(uint64_t id)
     string sql = "SELECT Buf FROM Media WHERE Reserved0=" + to_string(id) + ";";
     for (int i = dbIndex - 1; i >= 0; i--) {
         string dbname = "MediaMSG" + to_string(i) + ".db";
-        DbRows_t rows = ExecDbQuery(dbname, sql);
+        DbRows_t rows;
+        try {
+            rows = ExecDbQuery(dbname, sql);
+        } catch (const std::exception &) {
+            LOG_ERROR("Audio lookup query failed");
+            return vector<uint8_t>();
+        }
         if (rows.empty()) {
             continue;
         }

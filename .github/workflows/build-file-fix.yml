@@ -1,7 +1,10 @@
-name: Build file-send fix for WeChat 3.9.11.25
+name: Build history-query driver for WeChat 3.9.11.25
 
 on:
   workflow_dispatch:
+  push:
+    branches:
+      - fix/history-query-39.3.3.2
 
 permissions:
   contents: read
@@ -60,7 +63,7 @@ jobs:
       - name: Upload verified DLLs and manifest
         uses: actions/upload-artifact@v4
         with:
-          name: WeChatFerry-39.3.3.1-WeChat-3.9.11.25-x64
-          path: artifacts/WeChatFerry-39.3.3.1-WeChat-3.9.11.25-x64/*
+          name: WeChatFerry-39.3.3.2-WeChat-3.9.11.25-x64
+          path: artifacts/WeChatFerry-39.3.3.2-WeChat-3.9.11.25-x64/*
           if-no-files-found: error
           retention-days: 30

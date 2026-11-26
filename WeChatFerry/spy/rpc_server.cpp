@@ -9,6 +9,7 @@
 #include <random>
 #include <sstream>
 #include <string>
+#include <stdexcept>
 #include <thread>
 
 #include <magic_enum.hpp>
@@ -33,8 +34,8 @@
 #include "user_info.h"
 #include "util.h"
 
-#define URL_SIZE   20
-#define BASE_URL   "tcp://0.0.0.0"
+#define URL_SIZE   64
+#define BASE_URL   "tcp://127.0.0.1"
 #define G_BUF_SIZE (16 * 1024 * 1024)
 
 namespace fs = std::filesystem;
@@ -550,14 +551,17 @@ bool func_exec_db_query(char *db, char *sql, uint8_t *out, size_t *len)
     rsp.which_msg = Response_rows_tag;
     DbRows_t rows;
 
-    if ((db == NULL) || (sql == NULL)) {
-        LOG_ERROR("Empty db or sql.");
-    } else {
+    try {
+        if ((db == NULL) || (sql == NULL)) throw std::invalid_argument("Empty database query");
         rows = ExecDbQuery(db, sql);
+        rsp.msg.rows.rows.arg          = &rows;
+        rsp.msg.rows.rows.funcs.encode = encode_rows;
+    } catch (const std::exception &) {
+        // 只记录固定失败类别，不记录 SQL、账号或消息正文。
+        LOG_ERROR("Database query failed");
+        rsp.which_msg = Response_status_tag;
+        rsp.msg.status = -3;
     }
-
-    rsp.msg.rows.rows.arg          = &rows;
-    rsp.msg.rows.rows.funcs.encode = encode_rows;
 
     pb_ostream_t stream = pb_ostream_from_buffer(out, *len);
     if (!pb_encode(&stream, Response_fields, &rsp)) {

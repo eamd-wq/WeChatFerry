@@ -8,7 +8,7 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $repoRoot = Split-Path $PSScriptRoot -Parent
 $expectedWechatVersion = '3.9.11.25'
-$driverVersion = '39.3.3.1'
+$driverVersion = '39.3.3.2'
 $vcpkgRevision = '10b7a178346f3f0abef60cecd5130e295afd8da4'
 $utf8 = [System.Text.UTF8Encoding]::new($false)
 
