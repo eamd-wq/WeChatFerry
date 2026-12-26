@@ -124,7 +124,7 @@ static UINT64 GetFuncOffset(LPCWSTR dllPath, LPCSTR funcName)
         return 0;
     }
 
-    LPVOID absAddr = GetProcAddress(dll, funcName);
+    LPVOID absAddr = reinterpret_cast<LPVOID>(GetProcAddress(dll, funcName));
     UINT64 offset  = (UINT64)absAddr - (UINT64)dll;
     FreeLibrary(dll);
 

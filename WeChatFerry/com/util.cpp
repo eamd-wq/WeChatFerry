@@ -1,4 +1,4 @@
-﻿#include "Shlwapi.h"
+#include "Shlwapi.h"
 #include "framework.h"
 #include <codecvt>
 #include <locale>
@@ -10,6 +10,7 @@
 
 #include "log.h"
 #include "util.h"
+#include "wechat_target.h"
 
 #pragma comment(lib, "shlwapi")
 #pragma comment(lib, "Version.lib")
@@ -165,20 +166,7 @@ int GetWeChatVersion(wchar_t *version)
 }
 
 DWORD GetWeChatPid()
-{
-    DWORD pid           = 0;
-    HANDLE hSnapshot    = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-    PROCESSENTRY32 pe32 = { sizeof(PROCESSENTRY32) };
-    while (Process32Next(hSnapshot, &pe32)) {
-        wstring strProcess = pe32.szExeFile;
-        if (strProcess == WECHAREXE) {
-            pid = pe32.th32ProcessID;
-            break;
-        }
-    }
-    CloseHandle(hSnapshot);
-    return pid;
-}
+{ return webot::FindWechatTarget(); }
 
 enum class WindowsArchiture { x32, x64 };
 static WindowsArchiture GetWindowsArchitecture()
