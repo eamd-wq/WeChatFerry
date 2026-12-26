@@ -1,4 +1,5 @@
-﻿#include "util.h"
+#include "util.h"
+#include "wechat_target.h"
 
 #include <codecvt>
 #include <filesystem>
@@ -58,21 +59,7 @@ std::string gb2312_to_utf8(const char *gb2312)
 }
 
 static DWORD get_wechat_pid()
-{
-    DWORD pid        = 0;
-    HANDLE hSnapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-    if (hSnapshot == INVALID_HANDLE_VALUE) return 0;
-
-    PROCESSENTRY32W pe32 = { sizeof(PROCESSENTRY32W) };
-    while (Process32NextW(hSnapshot, &pe32)) {
-        if (pe32.szExeFile == s2w(WECHATEXE)) {
-            pid = pe32.th32ProcessID;
-            break;
-        }
-    }
-    CloseHandle(hSnapshot);
-    return pid;
-}
+{ return webot::FindWechatTarget(); }
 
 static std::optional<std::string> get_wechat_path()
 {

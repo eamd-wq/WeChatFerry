@@ -19,6 +19,28 @@ extern "C" IMAGE_DOS_HEADER __ImageBase;
 static bool injected    = false;
 static HANDLE wcProcess = NULL;
 static HMODULE spyBase  = NULL;
+
+// 本机句柄归 SDK 所有，初始化失败或 DLL 卸载时同样必须回收。
+static void ReleaseSdkState()
+{
+    const DWORD savedError = GetLastError();
+    const HANDLE process = wcProcess;
+    wcProcess = NULL;
+    spyBase = NULL;
+    injected = false;
+    if (process != NULL) {
+        CloseHandle(process);
+    }
+    SetLastError(savedError);
+}
+
+struct ReleaseSdkStateOnUnload
+{
+    ~ReleaseSdkStateOnUnload() { ReleaseSdkState(); }
+};
+static ReleaseSdkStateOnUnload releaseSdkStateOnUnload;
+
+
 static std::string spyDllPath;
 
 //区分MSVC和MinGW
@@ -92,7 +114,8 @@ static std::string get_dll_path(bool debug)
     path /= debug ? WCFSPYDLL_DEBUG : WCFSPYDLL;
 
     if (!fs::exists(path)) {
-        util::MsgBox(NULL, path.string().c_str(), "文件不存在", MB_ICONERROR);
+        OutputDebugStringA("WxInitSDK spy DLL file does not exist.\n");
+        SetLastError(ERROR_FILE_NOT_FOUND);
         return "";
     }
 
@@ -101,6 +124,10 @@ static std::string get_dll_path(bool debug)
 extern "C" {
 __declspec(dllexport) int WxInitSDK(bool debug, int port)
 {
+    if (injected || wcProcess != NULL) {
+        return ERROR_BUSY;
+    }
+
     if (!show_disclaimer()) {
         exit(-1); // 用户拒绝协议，退出程序
     }
@@ -115,14 +142,14 @@ __declspec(dllexport) int WxInitSDK(bool debug, int port)
 
     status = util::open_wechat(wcPid);
     if (status != 0) {
-        util::MsgBox(NULL, "打开微信失败", "WxInitSDK", 0);
+        OutputDebugStringA("WxInitSDK failed to locate or open WeChat.\n");
         return status;
     }
 
     std::this_thread::sleep_for(std::chrono::seconds(2)); // 等待微信打开
     wcProcess = inject_dll(wcPid, spyDllPath, &spyBase);
     if (wcProcess == NULL) {
-        util::MsgBox(NULL, "注入失败", "WxInitSDK", 0);
+        OutputDebugStringA("WxInitSDK failed to inject spy DLL.\n");
         return -1;
     }
     injected = true;
@@ -135,7 +162,13 @@ __declspec(dllexport) int WxInitSDK(bool debug, int port)
     bool success = call_dll_func_ex(wcProcess, spyDllPath, spyBase, "InitSpy", (LPVOID)&pp, sizeof(util::PortPath),
                                     (DWORD *)&status);
     if (!success || status != 0) {
-        WxDestroySDK();
+        const DWORD savedError = GetLastError();
+        if (!success && savedError == ERROR_TIMEOUT) {
+            ReleaseSdkState();
+            SetLastError(savedError);
+        } else {
+            WxDestroySDK();
+        }
     }
 
     return status;
@@ -143,19 +176,30 @@ __declspec(dllexport) int WxInitSDK(bool debug, int port)
 
 __declspec(dllexport) int WxDestroySDK()
 {
-    if (!injected) {
-        return 1; // 未注入
+    if (!injected || wcProcess == NULL) {
+        ReleaseSdkState();
+        return 0;
     }
 
+    // 微信已结束时只回收本机句柄，不再对失效会话执行远端清理。
+    const DWORD state = WaitForSingleObject(wcProcess, 0);
+    if (state == WAIT_OBJECT_0) {
+        ReleaseSdkState();
+        return 0;
+    }
+    if (state != WAIT_TIMEOUT) {
+        const DWORD error = GetLastError();
+        ReleaseSdkState();
+        return error != 0 ? static_cast<int>(error) : ERROR_INVALID_HANDLE;
+    }
+
+    int status = 0;
     if (!call_dll_func(wcProcess, spyDllPath, spyBase, "CleanupSpy", NULL)) {
-        return -1;
+        status = -1;
+    } else if (!eject_dll(wcProcess, spyBase)) {
+        status = -2;
     }
-
-    if (!eject_dll(wcProcess, spyBase)) {
-        return -2;
-    }
-    injected = false;
-
-    return 0;
+    ReleaseSdkState();
+    return status;
 }
 }
