@@ -114,7 +114,8 @@ static std::string get_dll_path(bool debug)
     path /= debug ? WCFSPYDLL_DEBUG : WCFSPYDLL;
 
     if (!fs::exists(path)) {
-        util::MsgBox(NULL, path.string().c_str(), "文件不存在", MB_ICONERROR);
+        OutputDebugStringA("WxInitSDK spy DLL file does not exist.\n");
+        SetLastError(ERROR_FILE_NOT_FOUND);
         return "";
     }
 
@@ -141,14 +142,14 @@ __declspec(dllexport) int WxInitSDK(bool debug, int port)
 
     status = util::open_wechat(wcPid);
     if (status != 0) {
-        util::MsgBox(NULL, "打开微信失败", "WxInitSDK", 0);
+        OutputDebugStringA("WxInitSDK failed to locate or open WeChat.\n");
         return status;
     }
 
     std::this_thread::sleep_for(std::chrono::seconds(2)); // 等待微信打开
     wcProcess = inject_dll(wcPid, spyDllPath, &spyBase);
     if (wcProcess == NULL) {
-        util::MsgBox(NULL, "注入失败", "WxInitSDK", 0);
+        OutputDebugStringA("WxInitSDK failed to inject spy DLL.\n");
         return -1;
     }
     injected = true;
@@ -161,7 +162,13 @@ __declspec(dllexport) int WxInitSDK(bool debug, int port)
     bool success = call_dll_func_ex(wcProcess, spyDllPath, spyBase, "InitSpy", (LPVOID)&pp, sizeof(util::PortPath),
                                     (DWORD *)&status);
     if (!success || status != 0) {
-        WxDestroySDK();
+        const DWORD savedError = GetLastError();
+        if (!success && savedError == ERROR_TIMEOUT) {
+            ReleaseSdkState();
+            SetLastError(savedError);
+        } else {
+            WxDestroySDK();
+        }
     }
 
     return status;
