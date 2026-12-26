@@ -8,18 +8,46 @@
 
 using namespace std;
 
+static constexpr DWORD kInjectAccess =
+    PROCESS_CREATE_THREAD | PROCESS_QUERY_INFORMATION | PROCESS_VM_OPERATION | PROCESS_VM_WRITE | PROCESS_VM_READ
+    | SYNCHRONIZE;
+static constexpr DWORD kRemoteThreadTimeoutMs = 15000;
+
+static void ReportInjectorError(LPCWSTR message)
+{
+    const DWORD error = GetLastError();
+    OutputDebugStringW(message);
+    SetLastError(error);
+}
+
+static bool WaitRemoteThread(HANDLE hThread)
+{
+    const DWORD state = WaitForSingleObject(hThread, kRemoteThreadTimeoutMs);
+    if (state == WAIT_OBJECT_0) {
+        return true;
+    }
+    if (state == WAIT_TIMEOUT) {
+        OutputDebugStringW(L"SDK remote thread timed out.\n");
+        SetLastError(ERROR_TIMEOUT);
+    } else {
+        ReportInjectorError(L"SDK remote thread wait failed.\n");
+    }
+    return false;
+}
+
 HMODULE GetTargetModuleBase(HANDLE process, string dll)
 {
     DWORD cbNeeded;
     HMODULE moduleHandleList[512];
     BOOL ret = EnumProcessModulesEx(process, moduleHandleList, sizeof(moduleHandleList), &cbNeeded, LIST_MODULES_64BIT);
     if (!ret) {
-        MessageBox(NULL, L"获取模块失败", L"GetTargetModuleBase", 0);
+        ReportInjectorError(L"GetTargetModuleBase failed to enumerate modules.\n");
         return NULL;
     }
 
     if (cbNeeded > sizeof(moduleHandleList)) {
-        MessageBox(NULL, L"模块数量过多", L"GetTargetModuleBase", 0);
+        OutputDebugStringW(L"GetTargetModuleBase module list exceeded buffer.\n");
+        SetLastError(ERROR_INSUFFICIENT_BUFFER);
         return NULL;
     }
     DWORD processCount = cbNeeded / sizeof(HMODULE);
@@ -39,52 +67,85 @@ HANDLE InjectDll(DWORD pid, LPCWSTR dllPath, HMODULE *injectedBase)
     HANDLE hThread;
     SIZE_T cszDLL = (wcslen(dllPath) + 1) * sizeof(WCHAR);
 
-    // 1. 打开目标进程
-    HANDLE hProcess = OpenProcess(PROCESS_ALL_ACCESS, FALSE, pid);
+    // 1. 按最小必需权限打开目标进程，避免申请 PROCESS_ALL_ACCESS。
+    HANDLE hProcess = OpenProcess(kInjectAccess, FALSE, pid);
     if (hProcess == NULL) {
-        MessageBox(NULL, L"打开进程失败", L"InjectDll", 0);
+        ReportInjectorError(L"InjectDll failed to open process.\n");
         return NULL;
     }
 
     // 2. 在目标进程的内存里开辟空间
     LPVOID pRemoteAddress = VirtualAllocEx(hProcess, NULL, cszDLL, MEM_COMMIT, PAGE_READWRITE);
     if (pRemoteAddress == NULL) {
-        MessageBox(NULL, L"DLL 路径写入失败", L"InjectDll", 0);
+        const DWORD error = GetLastError();
+        CloseHandle(hProcess);
+        OutputDebugStringW(L"InjectDll failed to allocate remote path buffer.\n");
+        SetLastError(error);
         return NULL;
     }
 
     // 3. 把 dll 的路径写入到目标进程的内存空间中
-    WriteProcessMemory(hProcess, pRemoteAddress, dllPath, cszDLL, NULL);
+    if (!WriteProcessMemory(hProcess, pRemoteAddress, dllPath, cszDLL, NULL)) {
+        const DWORD error = GetLastError();
+        VirtualFreeEx(hProcess, pRemoteAddress, 0, MEM_RELEASE);
+        CloseHandle(hProcess);
+        OutputDebugStringW(L"InjectDll failed to write remote path buffer.\n");
+        SetLastError(error);
+        return NULL;
+    }
 
-    // 3. 创建一个远程线程，让目标进程调用 LoadLibrary
+    // 4. 创建一个远程线程，让目标进程调用 LoadLibraryW
     HMODULE k32 = GetModuleHandle(L"kernel32.dll");
     if (k32 == NULL) {
-        MessageBox(NULL, L"获取 kernel32 失败", L"InjectDll", 0);
+        const DWORD error = GetLastError();
+        VirtualFreeEx(hProcess, pRemoteAddress, 0, MEM_RELEASE);
+        CloseHandle(hProcess);
+        OutputDebugStringW(L"InjectDll failed to get kernel32.\n");
+        SetLastError(error);
         return NULL;
     }
 
     FARPROC libAddr = GetProcAddress(k32, "LoadLibraryW");
     if (!libAddr) {
-        MessageBox(NULL, L"获取 LoadLibrary 失败", L"InjectDll", 0);
+        const DWORD error = GetLastError();
+        VirtualFreeEx(hProcess, pRemoteAddress, 0, MEM_RELEASE);
+        CloseHandle(hProcess);
+        OutputDebugStringW(L"InjectDll failed to get LoadLibraryW.\n");
+        SetLastError(error);
         return NULL;
     }
 
     hThread = CreateRemoteThread(hProcess, NULL, 0, (LPTHREAD_START_ROUTINE)libAddr, pRemoteAddress, 0, NULL);
     if (hThread == NULL) {
+        const DWORD error = GetLastError();
         VirtualFreeEx(hProcess, pRemoteAddress, 0, MEM_RELEASE);
         CloseHandle(hProcess);
-        MessageBox(NULL, L"CreateRemoteThread 失败", L"InjectDll", 0);
+        OutputDebugStringW(L"InjectDll CreateRemoteThread failed.\n");
+        SetLastError(error);
         return NULL;
     }
 
-    WaitForSingleObject(hThread, -1);
+    const bool finished = WaitRemoteThread(hThread);
+    const DWORD waitError = GetLastError();
     CloseHandle(hThread);
+    if (!finished) {
+        // 超时线程可能仍在读取远端路径页，不释放该内存页，避免触发目标进程 UAF。
+        CloseHandle(hProcess);
+        SetLastError(waitError);
+        return NULL;
+    }
 
     *injectedBase = GetTargetModuleBase(hProcess, filesystem::path(Wstring2String(dllPath)).filename().string());
-
     VirtualFreeEx(hProcess, pRemoteAddress, 0, MEM_RELEASE);
-    // CloseHandle(hProcess); // Close when exit
+    if (*injectedBase == NULL) {
+        const DWORD error = GetLastError();
+        CloseHandle(hProcess);
+        OutputDebugStringW(L"InjectDll could not find loaded spy module.\n");
+        SetLastError(error != 0 ? error : ERROR_MOD_NOT_FOUND);
+        return NULL;
+    }
 
+    // CloseHandle(hProcess); // Close when exit
     return hProcess;
 }
 
@@ -95,14 +156,14 @@ bool EjectDll(HANDLE process, HMODULE dllBase)
     // 使目标进程调用 FreeLibrary，卸载 DLL
     HMODULE k32 = GetModuleHandle(L"kernel32.dll");
     if (k32 == NULL) {
-        MessageBox(NULL, L"获取 kernel32 失败", L"InjectDll", 0);
-        return NULL;
+        ReportInjectorError(L"EjectDll failed to get kernel32.\n");
+        return false;
     }
 
     FARPROC libAddr = GetProcAddress(k32, "FreeLibraryAndExitThread");
     if (!libAddr) {
-        MessageBox(NULL, L"获取 FreeLibrary 失败", L"InjectDll", 0);
-        return NULL;
+        ReportInjectorError(L"EjectDll failed to get FreeLibraryAndExitThread.\n");
+        return false;
     }
     hThread = CreateRemoteThread(process, NULL, 0, (LPTHREAD_START_ROUTINE)libAddr, (LPVOID)dllBase, 0, NULL);
     if (hThread == NULL) {
@@ -112,8 +173,13 @@ bool EjectDll(HANDLE process, HMODULE dllBase)
         return false;
     }
 
-    WaitForSingleObject(hThread, INFINITE);
+    const bool finished = WaitRemoteThread(hThread);
+    const DWORD waitError = GetLastError();
     CloseHandle(hThread);
+    if (!finished) {
+        SetLastError(waitError);
+        return false;
+    }
     // 进程句柄由 SDK 状态统一释放。
     return true;
 }
@@ -122,12 +188,19 @@ static UINT64 GetFuncOffset(LPCWSTR dllPath, LPCSTR funcName)
 {
     HMODULE dll = LoadLibrary(dllPath);
     if (dll == NULL) {
-        MessageBox(NULL, L"获取 DLL 失败", L"GetFuncOffset", 0);
+        ReportInjectorError(L"GetFuncOffset failed to load DLL.\n");
         return 0;
     }
 
     LPVOID absAddr = reinterpret_cast<LPVOID>(GetProcAddress(dll, funcName));
-    UINT64 offset  = (UINT64)absAddr - (UINT64)dll;
+    if (absAddr == NULL) {
+        const DWORD error = GetLastError();
+        FreeLibrary(dll);
+        OutputDebugStringW(L"GetFuncOffset failed to locate export.\n");
+        SetLastError(error);
+        return 0;
+    }
+    UINT64 offset = (UINT64)absAddr - (UINT64)dll;
     FreeLibrary(dll);
 
     return offset;
@@ -139,21 +212,27 @@ bool CallDllFunc(HANDLE process, LPCWSTR dllPath, HMODULE dllBase, LPCSTR funcNa
     if (offset == 0) {
         return false;
     }
-    UINT64 pFunc = (UINT64)dllBase + GetFuncOffset(dllPath, funcName);
+    UINT64 pFunc = (UINT64)dllBase + offset;
     if (pFunc <= (UINT64)dllBase) {
         return false;
     }
 
     HANDLE hThread = CreateRemoteThread(process, NULL, 0, (LPTHREAD_START_ROUTINE)pFunc, NULL, 0, NULL);
     if (hThread == NULL) {
+        ReportInjectorError(L"CallDllFunc CreateRemoteThread failed.\n");
         return false;
     }
-    WaitForSingleObject(hThread, INFINITE);
-    if (ret != NULL) {
+    const bool finished = WaitRemoteThread(hThread);
+    const DWORD waitError = GetLastError();
+    if (finished && ret != NULL) {
         GetExitCodeThread(hThread, ret);
     }
 
     CloseHandle(hThread);
+    if (!finished) {
+        SetLastError(waitError);
+        return false;
+    }
     return true;
 }
 
@@ -164,31 +243,46 @@ bool CallDllFuncEx(HANDLE process, LPCWSTR dllPath, HMODULE dllBase, LPCSTR func
     if (offset == 0) {
         return false;
     }
-    UINT64 pFunc = (UINT64)dllBase + GetFuncOffset(dllPath, funcName);
+    UINT64 pFunc = (UINT64)dllBase + offset;
     if (pFunc <= (UINT64)dllBase) {
         return false;
     }
 
     LPVOID pRemoteAddress = VirtualAllocEx(process, NULL, sz, MEM_COMMIT, PAGE_READWRITE);
     if (pRemoteAddress == NULL) {
-        MessageBox(NULL, L"申请内存失败", L"CallDllFuncEx", 0);
-        return NULL;
+        ReportInjectorError(L"CallDllFuncEx failed to allocate remote buffer.\n");
+        return false;
     }
 
-    WriteProcessMemory(process, pRemoteAddress, parameter, sz, NULL);
+    if (!WriteProcessMemory(process, pRemoteAddress, parameter, sz, NULL)) {
+        const DWORD error = GetLastError();
+        VirtualFreeEx(process, pRemoteAddress, 0, MEM_RELEASE);
+        OutputDebugStringW(L"CallDllFuncEx failed to write remote buffer.\n");
+        SetLastError(error);
+        return false;
+    }
 
     HANDLE hThread = CreateRemoteThread(process, NULL, 0, (LPTHREAD_START_ROUTINE)pFunc, pRemoteAddress, 0, NULL);
     if (hThread == NULL) {
-        VirtualFree(pRemoteAddress, 0, MEM_RELEASE);
-        MessageBox(NULL, L"远程调用失败", L"CallDllFuncEx", 0);
+        const DWORD error = GetLastError();
+        VirtualFreeEx(process, pRemoteAddress, 0, MEM_RELEASE);
+        OutputDebugStringW(L"CallDllFuncEx CreateRemoteThread failed.\n");
+        SetLastError(error);
         return false;
     }
-    WaitForSingleObject(hThread, INFINITE);
-    VirtualFree(pRemoteAddress, 0, MEM_RELEASE);
-    if (ret != NULL) {
-        GetExitCodeThread(hThread, ret);
+    const bool finished = WaitRemoteThread(hThread);
+    const DWORD waitError = GetLastError();
+    if (finished) {
+        VirtualFreeEx(process, pRemoteAddress, 0, MEM_RELEASE);
+        if (ret != NULL) {
+            GetExitCodeThread(hThread, ret);
+        }
     }
 
     CloseHandle(hThread);
+    if (!finished) {
+        SetLastError(waitError);
+        return false;
+    }
     return true;
 }

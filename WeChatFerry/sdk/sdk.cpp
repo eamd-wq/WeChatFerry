@@ -46,7 +46,8 @@ static int GetDllPath(bool debug, wchar_t *dllPath)
     }
 
     if (!PathFileExists(dllPath)) {
-        MessageBox(NULL, dllPath, L"文件不存在", 0);
+        OutputDebugStringW(L"WxInitSDK spy DLL file does not exist.\n");
+        SetLastError(ERROR_FILE_NOT_FOUND);
         return ERROR_FILE_NOT_FOUND;
     }
 
@@ -69,19 +70,19 @@ int WxInitSDK(bool debug, int port)
 
     status = OpenWeChat(&wcPid);
     if (status != 0) {
-        MessageBox(NULL, L"打开微信失败", L"WxInitSDK", 0);
+        OutputDebugStringW(L"WxInitSDK failed to locate or open WeChat.\n");
         return status;
     }
 
     if (!IsProcessX64(wcPid)) {
-        MessageBox(NULL, L"只支持 64 位微信", L"WxInitSDK", 0);
+        OutputDebugStringW(L"WxInitSDK requires 64-bit WeChat.\n");
         return -1;
     }
 
     Sleep(2000); // 等待微信打开
     wcProcess = InjectDll(wcPid, spyDllPath, &spyBase);
     if (wcProcess == NULL) {
-        MessageBox(NULL, L"注入失败", L"WxInitSDK", 0);
+        OutputDebugStringW(L"WxInitSDK failed to inject spy DLL.\n");
         return -1;
     }
 
@@ -90,7 +91,13 @@ int WxInitSDK(bool debug, int port)
     sprintf_s(pp.path, MAX_PATH, "%s", std::filesystem::current_path().string().c_str());
 
     if (!CallDllFuncEx(wcProcess, spyDllPath, spyBase, "InitSpy", (LPVOID)&pp, sizeof(PortPath_t), NULL)) {
-        MessageBox(NULL, L"初始化失败", L"WxInitSDK", 0);
+        const DWORD savedError = GetLastError();
+        OutputDebugStringW(L"WxInitSDK InitSpy failed.\n");
+        if (savedError != ERROR_TIMEOUT && spyBase != NULL) {
+            EjectDll(wcProcess, spyBase);
+        }
+        ReleaseSdkState();
+        SetLastError(savedError);
         return -1;
     }
 
