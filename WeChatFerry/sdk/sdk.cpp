@@ -11,6 +11,28 @@
 static BOOL injected              = false;
 static HANDLE wcProcess           = NULL;
 static HMODULE spyBase            = NULL;
+
+// 本机句柄归 SDK 所有，初始化失败或 DLL 卸载时同样必须回收。
+static void ReleaseSdkState()
+{
+    const DWORD savedError = GetLastError();
+    const HANDLE process = wcProcess;
+    wcProcess = NULL;
+    spyBase = NULL;
+    injected = false;
+    if (process != NULL) {
+        CloseHandle(process);
+    }
+    SetLastError(savedError);
+}
+
+struct ReleaseSdkStateOnUnload
+{
+    ~ReleaseSdkStateOnUnload() { ReleaseSdkState(); }
+};
+static ReleaseSdkStateOnUnload releaseSdkStateOnUnload;
+
+
 static WCHAR spyDllPath[MAX_PATH] = { 0 };
 
 static int GetDllPath(bool debug, wchar_t *dllPath)
@@ -33,6 +55,10 @@ static int GetDllPath(bool debug, wchar_t *dllPath)
 
 int WxInitSDK(bool debug, int port)
 {
+    if (injected || wcProcess != NULL) {
+        return ERROR_BUSY;
+    }
+
     int status  = 0;
     DWORD wcPid = 0;
 
@@ -74,17 +100,29 @@ int WxInitSDK(bool debug, int port)
 
 int WxDestroySDK()
 {
-    if (!injected) {
-        return -1;
+    if (!injected || wcProcess == NULL) {
+        ReleaseSdkState();
+        return 0;
     }
 
+    // 微信已结束时只回收本机句柄，不再对失效会话执行远端清理。
+    const DWORD state = WaitForSingleObject(wcProcess, 0);
+    if (state == WAIT_OBJECT_0) {
+        ReleaseSdkState();
+        return 0;
+    }
+    if (state != WAIT_TIMEOUT) {
+        const DWORD error = GetLastError();
+        ReleaseSdkState();
+        return error != 0 ? static_cast<int>(error) : ERROR_INVALID_HANDLE;
+    }
+
+    int status = 0;
     if (!CallDllFunc(wcProcess, spyDllPath, spyBase, "CleanupSpy", NULL)) {
-        return -2;
+        status = -2;
+    } else if (!EjectDll(wcProcess, spyBase)) {
+        status = -3;
     }
-
-    if (!EjectDll(wcProcess, spyBase)) {
-        return -3; // TODO: Unify error codes
-    }
-
-    return 0;
+    ReleaseSdkState();
+    return status;
 }

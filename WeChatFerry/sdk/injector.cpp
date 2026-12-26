@@ -106,13 +106,15 @@ bool EjectDll(HANDLE process, HMODULE dllBase)
     }
     hThread = CreateRemoteThread(process, NULL, 0, (LPTHREAD_START_ROUTINE)libAddr, (LPVOID)dllBase, 0, NULL);
     if (hThread == NULL) {
-        MessageBox(NULL, L"FreeLibrary 调用失败!", L"EjectDll", 0);
+        const DWORD error = GetLastError();
+        OutputDebugStringW(L"SDK unload failed; caller receives the error status.\n");
+        SetLastError(error);
         return false;
     }
 
     WaitForSingleObject(hThread, INFINITE);
     CloseHandle(hThread);
-    CloseHandle(process);
+    // 进程句柄由 SDK 状态统一释放。
     return true;
 }
 
